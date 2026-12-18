@@ -1,0 +1,485 @@
+use sha2::Digest;
+
+/// SHA-512 of the source .deb, hex encoded (used for sha512sums=()).
+pub fn sha512_hex(data: &[u8]) -> String {
+    let mut h = sha2::Sha512::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// debtap tar_extract_cmd(): decompression flag derived from the member name.
+pub fn tar_extract_cmd(member: &str) -> String {
+    let m = member.to_lowercase();
+    if m.ends_with(".tar.zst") || m.ends_with(".tar.zstd") {
+        return "tar -xI unzstd".to_string();
+    }
+    let flags = if m.ends_with(".tar.gz") {
+        "z"
+    } else if m.ends_with(".tar.xz") || m.ends_with(".tar.lzma") {
+        "J"
+    } else if m.ends_with(".tar.bz2") {
+        "j"
+    } else {
+        ""
+    };
+    format!("tar -x{flags}")
+}
+/// debtap's PKGBUILD pkgname rule: append -bin unless the package is a
+/// multilib rebuild (lib32-* / *-multilib), and only when it ships binaries.
+pub fn pkgbuild_name(name: &str, has_usr_bin: bool) -> String {
+    let multilib = name.starts_with("lib32-") || name.ends_with("-multilib");
+    if has_usr_bin && !multilib {
+        format!("{name}-bin")
+    } else {
+        name.to_string()
+    }
+}
+
+/// debtap's arch rule: native 32/64-bit debs produce dual-arch PKGBUILDs,
+/// multilib rebuilds are x86_64-only.
+fn arch_array(arch: &str, multilib: bool) -> String {
+    if multilib {
+        return "arch=('x86_64')".to_string();
+    }
+    match arch {
+        "i686" | "x86_64" => "arch=('i686' 'x86_64')".to_string(),
+        other => format!("arch=({})", shell_literal(other)),
+    }
+}
+
+fn shell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+    {
+        value.to_string()
+    } else {
+        shell_literal(value)
+    }
+}
+
+fn shell_quote_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|i| shell_literal(i)).collect();
+    format!("({})", quoted.join(" "))
+}
+
+/// Recorded `package()` snippets beyond the tar extraction (layout fixes,
+/// license installs, cleanup), assembled in debtap's block order.
+#[derive(Debug, Default, Clone)]
+pub struct PkgInstall {
+    /// unconditional block (pkgbuildinstallations1)
+    pub common: Vec<String>,
+    /// inside `if [[ ${CARCH} == i686 ]]` (pkgbuildinstallations32)
+    pub arch32: Vec<String>,
+    /// inside `elif [[ ${CARCH} == x86_64 ]]` (pkgbuildinstallations64)
+    pub arch64: Vec<String>,
+    /// trailing cleanup (pkgbuildinstallations2, e.g. rm -rf usr/local)
+    pub cleanup: Vec<String>,
+    /// a .INSTALL file ships beside the PKGBUILD (install= line)
+    pub has_install_file: bool,
+}
+
+impl PkgInstall {
+    pub fn is_empty(&self) -> bool {
+        self.common.is_empty()
+            && self.arch32.is_empty()
+            && self.arch64.is_empty()
+            && self.cleanup.is_empty()
+    }
+
+    pub(crate) fn has_non_install_lines(&self) -> bool {
+        let check = |v: &Vec<String>| v.iter().any(|l| !l.starts_with("install"));
+        check(&self.common) || check(&self.arch32) || check(&self.arch64) || check(&self.cleanup)
+    }
+}
+
+/// Everything render() needs. `depends`/relation fields carry the Arch names
+/// translated from the .deb's control fields (see translate.rs), so PKGBUILD
+/// and .PKGINFO never drift apart.
+#[derive(Debug, Default, Clone)]
+pub struct Input {
+    pub name: String,
+    pub ver: String,
+    pub desc: String,
+    pub url: Option<String>,
+    pub arch: String,
+    /// header comment values (empty in quiet mode)
+    pub packager: String,
+    /// debtap -q writes "custom"; interactive license picking is P1.
+    pub license: Vec<String>,
+    pub depends: Vec<String>,
+    /// Recommends/Suggests translations, rendered as `optdepends=()` right
+    /// after depends (debtap emits it only when non-empty)
+    pub optdepends: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub provides: Vec<String>,
+    pub replaces: Vec<String>,
+    pub backup: Vec<String>,
+    pub has_usr_bin: bool,
+    /// data.tar member name inside the .deb (e.g. "data.tar.xz")
+    pub data_member: String,
+    /// sha512 of the source .deb
+    pub sha512: String,
+    /// recorded package() snippets (layout fixes etc.)
+    pub install: PkgInstall,
+}
+
+/// Render a debtap-compatible PKGBUILD.
+pub fn render(input: &Input) -> String {
+    let multilib = input.name.starts_with("lib32-") || input.name.ends_with("-multilib");
+    let pkgname = pkgbuild_name(&input.name, input.has_usr_bin);
+
+    // pkgver = "upstream-rel"; debtap's .PKGINFO always carries rel 1, so
+    // splitting the cleaned version matches both debtap and our .pkg.tar.
+    let (pkgver, pkgrel) = match input.ver.rsplit_once('-') {
+        Some((v, r)) => (v, r),
+        None => (input.ver.as_str(), "1"),
+    };
+
+    let mut s = String::new();
+    s.push_str("# Generated by debtrap\n");
+    s.push_str(&format!(
+        "# Maintainer: {}\n",
+        input.packager.replace(['\n', '\r'], " ")
+    ));
+    s.push_str(&format!(
+        "# Contributor: {}\n",
+        input.packager.replace(['\n', '\r'], " ")
+    ));
+    s.push_str(&format!("pkgname={}\n", shell_word(&pkgname)));
+    s.push_str(&format!("pkgver={}\n", shell_word(pkgver)));
+    s.push_str(&format!("pkgrel={}\n", shell_word(pkgrel)));
+    s.push_str(&format!("pkgdesc={}\n", shell_literal(&input.desc)));
+    s.push_str(&format!("{}\n", arch_array(&input.arch, multilib)));
+    if let Some(url) = &input.url {
+        s.push_str(&format!("url={}\n", shell_literal(url)));
+    }
+    let license = if input.license.is_empty() {
+        vec!["custom".to_string()]
+    } else {
+        input.license.clone()
+    };
+    s.push_str(&format!("license={}\n", shell_quote_list(&license)));
+    s.push_str("groups=('')\n");
+    if !input.depends.is_empty() {
+        s.push_str(&format!("depends={}\n", shell_quote_list(&input.depends)));
+    }
+    if !input.optdepends.is_empty() {
+        s.push_str(&format!(
+            "optdepends={}\n",
+            shell_quote_list(&input.optdepends)
+        ));
+    }
+    if !input.provides.is_empty() {
+        s.push_str(&format!("provides={}\n", shell_quote_list(&input.provides)));
+    }
+    if !input.conflicts.is_empty() {
+        s.push_str(&format!(
+            "conflicts={}\n",
+            shell_quote_list(&input.conflicts)
+        ));
+    }
+    if !input.replaces.is_empty() {
+        s.push_str(&format!("replaces={}\n", shell_quote_list(&input.replaces)));
+    }
+    if !input.backup.is_empty() {
+        s.push_str(&format!("backup={}\n", shell_quote_list(&input.backup)));
+    }
+    s.push_str("options=('!strip' '!emptydirs')\n");
+    if input.install.has_install_file {
+        s.push_str(&format!(
+            "install={}\n",
+            shell_word(&format!("{pkgname}.install"))
+        ));
+    }
+
+    // source / sha512sums: the local deb is checksummed for its own arch, the
+    // sibling arch keeps debtap's fill-me placeholder.
+    let dual = !multilib && (input.arch == "i686" || input.arch == "x86_64");
+    if dual {
+        let (self_tag, other_tag, self_deb, other_deb) = if input.arch == "i686" {
+            ("i686", "x86_64", "i386", "amd64")
+        } else {
+            ("x86_64", "i686", "amd64", "i386")
+        };
+        s.push_str(&format!(
+            "source_{self_tag}=(\"PUT_FULL_URL_FOR_DOWNLOADING_{self_deb}_DEB_PACKAGE_HERE\")\n"
+        ));
+        s.push_str(&format!(
+            "source_{other_tag}=(\"PUT_FULL_URL_FOR_DOWNLOADING_{other_deb}_DEB_PACKAGE_HERE\")\n"
+        ));
+        if input.arch == "i686" {
+            s.push_str(&format!("sha512sums_i686=('{}')\n", input.sha512));
+            s.push_str("sha512sums_x86_64=('PUT_SHA512SUM_OF_amd64_DEB_PACKAGE_HERE')\n");
+        } else {
+            s.push_str("sha512sums_i686=('PUT_SHA512SUM_OF_i386_DEB_PACKAGE_HERE')\n");
+            s.push_str(&format!("sha512sums_x86_64=('{}')\n", input.sha512));
+        }
+    } else {
+        s.push_str("source=(\"PUT_FULL_URL_FOR_DOWNLOADING_DEB_PACKAGE_HERE\")\n");
+        s.push_str(&format!("sha512sums=('{}')\n", input.sha512));
+    }
+
+    s.push_str("\npackage(){\n\n\t# Extract package data\n");
+    s.push_str(&format!(
+        "\t{} -f {} -C \"${{pkgdir}}\"\n",
+        tar_extract_cmd(&input.data_member),
+        shell_word(&input.data_member)
+    ));
+
+    // recorded layout fixes (debtap 3413-3467 assembly order)
+    if !input.install.is_empty() {
+        s.push_str("\n\t# Fix directory structure differences\n\tcd \"${pkgdir}\"\n");
+        for l in &input.install.common {
+            s.push_str(&format!("\t{l}\n"));
+        }
+        let dual = !multilib && (input.arch == "i686" || input.arch == "x86_64");
+        if dual && (!input.install.arch32.is_empty() || !input.install.arch64.is_empty()) {
+            if !input.install.arch32.is_empty() {
+                s.push_str("\n\tif [[ ${CARCH} == i686 ]]; then\n");
+                for l in &input.install.arch32 {
+                    s.push_str(&format!("\t\t{l}\n"));
+                }
+            }
+            if !input.install.arch64.is_empty() {
+                if !input.install.arch32.is_empty() {
+                    s.push_str("\telif [[ ${CARCH} == x86_64 ]]; then\n");
+                } else {
+                    s.push_str("\n\tif [[ ${CARCH} == x86_64 ]]; then\n");
+                }
+                for l in &input.install.arch64 {
+                    s.push_str(&format!("\t\t{l}\n"));
+                }
+            }
+            s.push_str("\tfi\n");
+        } else if input.arch == "x86_64" && !input.install.arch64.is_empty() {
+            s.push('\n');
+            for l in &input.install.arch64 {
+                s.push_str(&format!("\t{l}\n"));
+            }
+        }
+        for l in &input.install.cleanup {
+            s.push_str(&format!("\t{l}\n"));
+        }
+        if input.install.has_non_install_lines() {
+            s.push_str("\n\tcd ..\n");
+        }
+    }
+    s.push_str("\n}\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_roundtrips_without_shell_expansion() {
+        let value = "a'\" $HOME $(printf INJECTED) `printf BAD`\nsecond line";
+        let mut input = sample();
+        input.desc = value.into();
+        input.url = Some(value.into());
+        input.license = vec![value.into()];
+        input.backup = vec![value.into()];
+        let script = format!(
+            "{}\nprintf '%s\\0' \"$pkgdesc\" \"$url\" \"${{license[0]}}\" \"${{backup[0]}}\"",
+            render(&input)
+        );
+        let output = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, format!("{value}\0").repeat(4).as_bytes());
+    }
+
+    #[test]
+    fn sha512_known_vector() {
+        assert_eq!(
+            sha512_hex(b"abc"),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+    }
+
+    #[test]
+    fn extract_cmds_match_debtap() {
+        assert_eq!(tar_extract_cmd("data.tar"), "tar -x");
+        assert_eq!(tar_extract_cmd("data.tar.gz"), "tar -xz");
+        assert_eq!(tar_extract_cmd("data.tar.xz"), "tar -xJ");
+        assert_eq!(tar_extract_cmd("data.tar.bz2"), "tar -xj");
+        assert_eq!(tar_extract_cmd("data.tar.zst"), "tar -xI unzstd");
+    }
+
+    #[test]
+    fn bin_suffix_rules() {
+        assert_eq!(pkgbuild_name("hello", true), "hello-bin");
+        assert_eq!(pkgbuild_name("hello", false), "hello");
+        assert_eq!(pkgbuild_name("lib32-foo", true), "lib32-foo");
+        assert_eq!(pkgbuild_name("foo-multilib", true), "foo-multilib");
+    }
+
+    fn sample() -> Input {
+        Input {
+            name: "hello".into(),
+            ver: "2.10-1".into(),
+            desc: "GNU Hello, the classic greeting program".into(),
+            url: Some("http://www.gnu.org/software/hello/".into()),
+            arch: "x86_64".into(),
+            packager: String::new(),
+            license: vec![],
+            depends: vec![],
+            optdepends: vec![],
+            conflicts: vec![],
+            provides: vec![],
+            replaces: vec![],
+            backup: vec!["usr/share/info/hello.info.gz".into()],
+            has_usr_bin: true,
+            data_member: "data.tar.xz".into(),
+            sha512: "abcd".into(),
+            install: PkgInstall::default(),
+        }
+    }
+
+    #[test]
+    fn depends_rendered_when_present_and_absent_when_empty() {
+        let out = render(&sample());
+        assert!(!out.contains("depends="));
+
+        let mut i = sample();
+        i.depends = vec!["gtk3".into(), "nss".into(), "libutil-linux".into()];
+        let out = render(&i);
+        assert!(out.contains("depends=('gtk3' 'nss' 'libutil-linux')\n"));
+        assert!(bash_sanity(&out));
+    }
+
+    #[test]
+    fn package_body_with_layout_snippets() {
+        let mut i = sample();
+        i.arch = "x86_64".into();
+        i.install = PkgInstall {
+            common: vec![
+                "install -D -m644 \"usr/share/doc/app/copyright\" \"${pkgdir}/usr/share/licenses/${pkgname}/LICENSE\"".into(),
+                "mkdir -p usr/bin 2> /dev/null; mv bin/* usr/bin; rm -rf bin".into(),
+            ],
+            arch32: vec![],
+            arch64: vec!["mkdir -p usr/lib 2> /dev/null; mv lib64/* usr/lib; rm -rf lib64".into()],
+            cleanup: vec!["rm -rf usr/local".into()],
+            has_install_file: true,
+        };
+        let out = render(&i);
+        assert!(out.contains("install=hello-bin.install\n"));
+        assert!(out.contains("\t# Fix directory structure differences\n\tcd \"${pkgdir}\"\n"));
+        // common block first, tab-indented
+        assert!(out.contains("\n\tinstall -D -m644 \"usr/share/doc/app/copyright\""));
+        assert!(out.contains("\n\tmkdir -p usr/bin 2> /dev/null; mv bin/* usr/bin; rm -rf bin\n"));
+        // arch64 block inside CARCH conditional
+        assert!(out.contains("\tif [[ ${CARCH} == x86_64 ]]; then\n\t\tmkdir -p usr/lib"));
+        assert!(out.contains("\tfi\n"));
+        // cleanup last, then cd back (non-install lines exist)
+        assert!(out.contains("\n\trm -rf usr/local\n"));
+        assert!(out.contains("\n\tcd ..\n"));
+        assert!(out.ends_with("\n}\n"));
+        assert!(bash_sanity(&out));
+    }
+
+    #[test]
+    fn relation_arrays_rendered() {
+        let mut i = sample();
+        i.depends = vec!["gtk3".into()];
+        i.optdepends = vec!["libappindicator-gtk3".into()];
+        i.provides = vec!["zlibrary".into()];
+        i.conflicts = vec!["zlib".into()];
+        i.replaces = vec!["oldlib".into()];
+        let out = render(&i);
+        assert!(out.contains("depends=('gtk3')\n"));
+        // debtap places optdepends right after depends, only when non-empty
+        let depends_pos = out.find("depends=('gtk3')\n").unwrap();
+        let opt_pos = out.find("optdepends=('libappindicator-gtk3')\n").unwrap();
+        assert!(depends_pos < opt_pos);
+        assert!(out.contains("provides=('zlibrary')\n"));
+        assert!(out.contains("conflicts=('zlib')\n"));
+        assert!(out.contains("replaces=('oldlib')\n"));
+        assert!(bash_sanity(&out));
+
+        let out = render(&sample());
+        assert!(!out.contains("optdepends="));
+    }
+
+    #[test]
+    fn hello_golden() {
+        let out = render(&sample());
+        assert!(out.starts_with("# Generated by debtrap\n"));
+        assert!(out.contains("pkgname=hello-bin\n"));
+        assert!(out.contains("pkgver=2.10\npkgrel=1\n"));
+        assert!(out.contains("arch=('i686' 'x86_64')\n"));
+        assert!(out.contains("pkgdesc='GNU Hello, the classic greeting program'\n"));
+        assert!(out.contains("url='http://www.gnu.org/software/hello/'\n"));
+        assert!(out.contains("license=('custom')\n"));
+        assert!(out.contains("backup=('usr/share/info/hello.info.gz')\n"));
+        assert!(out
+            .contains("source_x86_64=(\"PUT_FULL_URL_FOR_DOWNLOADING_amd64_DEB_PACKAGE_HERE\")\n"));
+        assert!(
+            out.contains("source_i686=(\"PUT_FULL_URL_FOR_DOWNLOADING_i386_DEB_PACKAGE_HERE\")\n")
+        );
+        assert!(out.contains("sha512sums_x86_64=('abcd')\n"));
+        assert!(out.contains("sha512sums_i686=('PUT_SHA512SUM_OF_i386_DEB_PACKAGE_HERE')\n"));
+        assert!(out.ends_with(
+            "\t# Extract package data\n\ttar -xJ -f data.tar.xz -C \"${pkgdir}\"\n\n}\n"
+        ));
+        // makepkg must be able to source it
+        assert!(bash_sanity(&out));
+    }
+
+    #[test]
+    fn lib32_is_single_arch_and_never_bin() {
+        let mut i = sample();
+        i.name = "lib32-hello".into();
+        i.has_usr_bin = true;
+        let out = render(&i);
+        assert!(out.contains("pkgname=lib32-hello\n"));
+        assert!(out.contains("arch=('x86_64')\n"));
+        assert!(out.contains("source=(\"PUT_FULL_URL_FOR_DOWNLOADING_DEB_PACKAGE_HERE\")\n"));
+        assert!(out.contains("sha512sums=('abcd')\n"));
+        assert!(bash_sanity(&out));
+    }
+
+    #[test]
+    fn any_arch_shape() {
+        let mut i = sample();
+        i.arch = "any".into();
+        i.has_usr_bin = false;
+        let out = render(&i);
+        assert!(out.contains("arch=('any')\n"));
+        assert!(out.contains("pkgname=hello\n"));
+        assert!(out.contains("source=(\"PUT_FULL_URL_FOR_DOWNLOADING_DEB_PACKAGE_HERE\")\n"));
+        assert!(bash_sanity(&out));
+    }
+
+    /// `bash -n` parses the PKGBUILD when bash exists; always true otherwise.
+    fn bash_sanity(text: &str) -> bool {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return true;
+        };
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(text.as_bytes());
+        }
+        child.wait().map(|st| st.success()).unwrap_or(true)
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "debtrap-core"
+description = "debtrap core: deb parsing, file-to-package index, Arch package building"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ar = "0.9"
+tar = "0.4"
+flate2 = "1"
+xz2 = "0.1"
+bzip2 = "0.6"
+zstd = "0.13"
+md-5 = "0.10"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+indexmap = { version = "2", features = ["serde"] }
+directories = "6"
+ureq = { version = "3", features = ["platform-verifier"] }
+tempfile = "3"
+toml = "1.1.5"
+goblin = "0.10.7"
